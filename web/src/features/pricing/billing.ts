@@ -12,7 +12,7 @@ import { api, isApiError } from "@/api";
 import type { Formatters } from "@/i18n";
 import { t as liveT } from "./i18n";
 import { payOriginOf } from "./payOrigin";
-import type { BillingPlans, Interval, Plan, Price, SubscriptionStatus } from "./types";
+import type { BillingPlans, Interval, Plan, Price, Subscription, SubscriptionStatus } from "./types";
 import type { StatusTone } from "@/components/ui";
 
 /** Where Stripe shows an invoice (hosted page and PDF). */
@@ -113,6 +113,16 @@ export function termText(f: Pick<Formatters, "number">, plan: Plan, interval: In
   return m ? liveT("price.yearTerm", { yearly, monthly: money(f, m.amount, m.currency) }) : liveT("price.yearTermNoMonthly", { yearly });
 }
 
+/**
+ * plan with the founding prices when sub is a founding subscription staying
+ * on that plan (its interval switches and yearly tail keep the founding
+ * price), else plan itself.
+ */
+export function pricesOfSub(data: BillingPlans | null | undefined, plan: Plan, sub: Subscription | null | undefined): Plan {
+  const f = data?.founding;
+  return sub?.founding && f && f.plan === plan.id && sub.plan === plan.id && f.prices.length > 0 ? { ...plan, prices: f.prices } : plan;
+}
+
 /** "17 %" / "17%". */
 export function percent(f: Pick<Formatters, "number">, share: number): string {
   return f.number(share, { style: "percent", maximumFractionDigits: 0 });
@@ -202,6 +212,8 @@ export function invoiceHref(url: string): string | undefined {
   return INVOICE_PREFIXES.some(p => url.startsWith(p)) ? url : undefined;
 }
 
+/** internal/billing Trial*: why the trial cannot start (409 trial_<reason>). */
+const TRIAL_REASONS = ["disabled", "used", "too_new", "paying", "paid_before", "team_set", "grant_active", "mailbox"] as const;
 const ERROR_CODES = ["already_subscribed", "stripe_unavailable", "billing_not_configured", "no_customer", "no_subscription", "same_plan", "onion_not_supported", "billing_not_ready", "support_unavailable"] as const;
 
 /** A sentence for an error of /api/billing/* in the current language. */
@@ -209,6 +221,10 @@ export function billingError(e: unknown): string {
   if (e instanceof RedirectRefused) return liveT("err.redirect");
   if (e instanceof SupportLimit) return liveT("err.supportLimit");
   for (const code of ERROR_CODES) if (isApiError(e, code)) return liveT(`err.${code}`);
+  if (isApiError(e) && e.code.startsWith("trial_")) {
+    const reason = e.code.slice(6);
+    return (TRIAL_REASONS as readonly string[]).includes(reason) ? liveT(`err.trial.${reason as (typeof TRIAL_REASONS)[number]}`) : liveT("err.trial");
+  }
   if (isApiError(e, "validation_failed")) {
     const text = Object.values(e.fields ?? {}).map(fieldMessage).join(" ");
     if (text) return text;
@@ -226,4 +242,19 @@ export function useResetOnReturn(reset: () => void) {
     window.addEventListener("pageshow", onShow);
     return () => window.removeEventListener("pageshow", onShow);
   }, [reset]);
+}
+
+/**
+ * The founding price of plan for interval while places are left (the
+ * checkout then uses it by itself); undefined otherwise.
+ */
+export function foundingPriceFor(data: BillingPlans | null | undefined, planId: string, interval: Interval): Price | undefined {
+  const f = data?.founding;
+  if (!f || f.left <= 0 || f.plan !== planId) return undefined;
+  return f.prices.find(p => p.interval === interval);
+}
+
+/** Whole days from now until at (at least 0), rounded up. */
+export function daysUntil(at: string): number {
+  return Math.max(0, Math.ceil((new Date(at).getTime() - Date.now()) / 86_400_000));
 }
